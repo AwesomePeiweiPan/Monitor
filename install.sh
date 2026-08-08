@@ -9,6 +9,7 @@ APPLICATION_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 DESKTOP_ID="io.github.AwesomePeiweiPan.Monitor"
 USER_SERVICE="desktop-hardware-monitor.service"
+LEGACY_USER_SERVICE="desktop-temperature-widget.service"
 FAN_SERVICE="desktop-hardware-monitor-fan.service"
 START_APP=true
 INSTALL_FAN=true
@@ -48,7 +49,7 @@ install_dependencies() {
         printf '未检测到 apt；请手动安装 Python 3、PyGObject/GTK 3 和 iproute2。\n'
         return
     fi
-    for package in python3 python3-gi gir1.2-gtk-3.0 iproute2; do
+    for package in python3 python3-gi gir1.2-gtk-3.0 gir1.2-secret-1 iproute2 openssh-client; do
         if ! dpkg -s "$package" >/dev/null 2>&1; then
             missing+=("$package")
         fi
@@ -79,6 +80,16 @@ sed "s|@APP_DIR@|${APP_DIR}|g" \
     "$PROJECT_DIR/packaging/${DESKTOP_ID}.desktop.in" >"$desktop_temp"
 install -m 0644 "$desktop_temp" "$APPLICATION_DIR/${DESKTOP_ID}.desktop"
 
+desktop_directory="${HOME}/Desktop"
+if [[ -d "${HOME}/桌面" && ! -d "$desktop_directory" ]]; then
+    desktop_directory="${HOME}/桌面"
+fi
+if [[ -d "$desktop_directory" ]]; then
+    install -m 0755 "$desktop_temp" "$desktop_directory/硬件监控.desktop"
+    gio set "$desktop_directory/硬件监控.desktop" metadata::trusted true \
+        >/dev/null 2>&1 || true
+fi
+
 old_settings="${HOME}/.config/desktop-temperature-widget/settings.json"
 if [[ ! -e "$CONFIG_DIR/settings.json" && -f "$old_settings" ]]; then
     install -m 0600 "$old_settings" "$CONFIG_DIR/settings.json"
@@ -95,7 +106,10 @@ fi
 
 systemctl --user daemon-reload
 if "$START_APP"; then
-    systemctl --user enable --now "$USER_SERVICE"
+    systemctl --user disable --now "$LEGACY_USER_SERVICE" \
+        >/dev/null 2>&1 || true
+    systemctl --user enable "$USER_SERVICE"
+    systemctl --user restart "$USER_SERVICE"
 fi
 
 fan_installed=false
