@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import shutil
 import subprocess
@@ -16,7 +17,9 @@ import sys
 import threading
 import time
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 import gi
 
@@ -24,15 +27,36 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
+try:
+    gi.require_version("Secret", "1")
+    from gi.repository import Secret  # type: ignore[attr-defined]  # noqa: E402
+except (ImportError, ValueError):
+    Secret = None  # type: ignore[assignment,misc]
+
 
 REFRESH_SECONDS = 3
+REMOTE_REFRESH_SECONDS = 8
 WINDOW_WIDTH = 430
 APP_ID = "io.github.AwesomePeiweiPan.Monitor"
 APP_ICON = APP_ID
 SERVICE_NAME = "desktop-hardware-monitor.service"
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = Path.home() / ".config/desktop-hardware-monitor/settings.json"
-DEFAULT_SETTINGS = {"opacity": 0.80, "fan_mode": "auto"}
+DEFAULT_SETTINGS = {
+    "opacity": 0.80,
+    "fan_mode": "auto",
+    "remote_enabled": True,
+    "remote_name": "AutoDL 开发机",
+    "remote_host": "autodl-4090",
+    "remote_user": "",
+    "remote_port": 0,
+    "remote_identity_file": "",
+    "remote_instance_uuid": "",
+    "remote_api_type": "auto",
+}
+SECRET_SCHEMA_NAME = f"{APP_ID}.RemoteCredentials"
+SSH_PASSWORD_SECRET = "remote-ssh-password"
+AUTODL_TOKEN_SECRET = "autodl-api-token"
 STYLE_CLASSES = (
     "temp-normal",
     "temp-warm",
@@ -67,6 +91,13 @@ def load_settings() -> dict[str, Any]:
         settings["opacity"] = min(0.95, max(0.25, float(settings["opacity"])))
     except (KeyError, TypeError, ValueError):
         settings["opacity"] = DEFAULT_SETTINGS["opacity"]
+    try:
+        port = int(settings.get("remote_port", 0))
+        settings["remote_port"] = port if 1 <= port <= 65535 else 0
+    except (TypeError, ValueError):
+        settings["remote_port"] = 0
+    if settings.get("remote_api_type") not in {"auto", "standard", "pro"}:
+        settings["remote_api_type"] = "auto"
     return settings
 
 
@@ -79,7 +110,63 @@ def save_settings(settings: dict[str, Any]) -> None:
         json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    temporary.chmod(0o600)
     temporary.replace(SETTINGS_FILE)
+
+
+def _secret_schema() -> Any | None:
+    if Secret is None:
+        return None
+    return Secret.Schema.new(
+        SECRET_SCHEMA_NAME,
+        Secret.SchemaFlags.NONE,
+        {"credential": Secret.SchemaAttributeType.STRING},
+    )
+
+
+def load_secret(name: str) -> str:
+    schema = _secret_schema()
+    if schema is None:
+        return ""
+    try:
+        return Secret.password_lookup_sync(
+            schema, {"credential": name}, None
+        ) or ""
+    except GLib.Error:
+        return ""
+
+
+def store_secret(name: str, value: str, label: str) -> bool:
+    schema = _secret_schema()
+    if schema is None:
+        return False
+    try:
+        return bool(
+            Secret.password_store_sync(
+                schema,
+                {"credential": name},
+                Secret.COLLECTION_DEFAULT,
+                label,
+                value,
+                None,
+            )
+        )
+    except GLib.Error:
+        return False
+
+
+def clear_secret(name: str) -> bool:
+    schema = _secret_schema()
+    if schema is None:
+        return False
+    try:
+        return bool(
+            Secret.password_clear_sync(
+                schema, {"credential": name}, None
+            )
+        )
+    except GLib.Error:
+        return False
 
 
 def read_millidegrees(path: Path) -> float | None:
@@ -613,6 +700,390 @@ def read_snapshot(
     return result
 
 
+REMOTE_METRICS_SCRIPT = r'''import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import time
+
+def text(path):
+    try:
+        return Path(path).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+def meminfo():
+    values = {}
+    for line in text("/proc/meminfo").splitlines():
+        name, sep, raw = line.partition(":")
+        if not sep:
+            continue
+        try:
+            values[name] = int(raw.split()[0]) * 1024
+        except (IndexError, ValueError):
+            pass
+    return values
+
+def disk(path):
+    try:
+        usage = shutil.disk_usage(path)
+        return {"total": usage.total, "used": usage.used, "free": usage.free}
+    except OSError:
+        return None
+
+info = {
+    "hostname": socket.gethostname(),
+    "sampled_at": time.time(),
+    "logical_cpus": os.cpu_count() or 1,
+    "cpu_usage_usec": None,
+    "cpu_quota": None,
+    "load_1m": None,
+    "memory_total": None,
+    "memory_used": None,
+    "disk_root": disk("/"),
+    "disk_data": disk("/root/autodl-tmp") if Path("/root/autodl-tmp").exists() else None,
+    "uptime": None,
+    "gpu": None,
+}
+
+try:
+    info["load_1m"] = float(text("/proc/loadavg").split()[0])
+except (IndexError, ValueError):
+    pass
+
+cpu_stat = text("/sys/fs/cgroup/cpu.stat")
+for line in cpu_stat.splitlines():
+    fields = line.split()
+    if len(fields) == 2 and fields[0] == "usage_usec":
+        info["cpu_usage_usec"] = number(fields[1])
+cpu_max = text("/sys/fs/cgroup/cpu.max").split()
+if len(cpu_max) == 2 and cpu_max[0] != "max":
+    quota = number(cpu_max[0])
+    period = number(cpu_max[1])
+    if quota is not None and period:
+        info["cpu_quota"] = quota / period
+if info["cpu_usage_usec"] is None:
+    usage_ns = number(text("/sys/fs/cgroup/cpuacct/cpuacct.usage"))
+    if usage_ns is not None:
+        info["cpu_usage_usec"] = usage_ns / 1000.0
+if info["cpu_quota"] is None:
+    quota = number(text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"))
+    period = number(text("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))
+    if quota is not None and period and quota > 0:
+        info["cpu_quota"] = quota / period
+if info["cpu_quota"] is None:
+    info["cpu_quota"] = float(info["logical_cpus"])
+
+memory = meminfo()
+limit = text("/sys/fs/cgroup/memory.max")
+current = text("/sys/fs/cgroup/memory.current")
+if not limit:
+    limit = text("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    current = text("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+try:
+    parsed_limit = int(limit)
+    if parsed_limit < (1 << 60):
+        info["memory_total"] = parsed_limit
+except ValueError:
+    pass
+try:
+    info["memory_used"] = int(current)
+except ValueError:
+    pass
+if info["memory_total"] is None:
+    info["memory_total"] = memory.get("MemTotal")
+    available = memory.get("MemAvailable", memory.get("MemFree", 0))
+    info["memory_used"] = max(0, (info["memory_total"] or 0) - available)
+
+try:
+    uptime = subprocess.run(
+        ["ps", "-o", "etimes=", "-p", "1"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=1,
+    ).stdout.strip()
+    info["uptime"] = int(uptime) if uptime else None
+except (OSError, ValueError, subprocess.TimeoutExpired):
+    pass
+
+try:
+    output = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,temperature.gpu,utilization.gpu,memory.total,memory.used,power.draw",
+            "--format=csv,noheader,nounits",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=2,
+    ).stdout.strip().splitlines()
+    if output:
+        fields = [field.strip() for field in output[0].split(",")]
+        if len(fields) == 6:
+            info["gpu"] = {
+                "name": fields[0],
+                "temperature": number(fields[1]),
+                "utilization": number(fields[2]),
+                "memory_total": number(fields[3]),
+                "memory_used": number(fields[4]),
+                "power": number(fields[5]),
+            }
+except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+    pass
+
+print(json.dumps(info, ensure_ascii=False, separators=(",", ":")))
+'''
+
+
+def build_ssh_invocation(
+    settings: dict[str, Any], remote_command: str
+) -> tuple[list[str], dict[str, str]]:
+    host = str(settings.get("remote_host", "")).strip()
+    if not host or host.startswith("-") or any(char.isspace() for char in host):
+        raise ValueError("SSH 主机或别名无效")
+
+    arguments = [
+        "ssh",
+        "-o",
+        "ConnectTimeout=4",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "ServerAliveInterval=4",
+        "-o",
+        "ServerAliveCountMax=1",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]
+    password = load_secret(SSH_PASSWORD_SECRET)
+    environment = dict(os.environ)
+    if password:
+        arguments.extend(
+            [
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "PreferredAuthentications=publickey,password,keyboard-interactive",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+            ]
+        )
+        environment.update(
+            {
+                "SSH_ASKPASS": str(APP_DIR / "monitor.py"),
+                "SSH_ASKPASS_REQUIRE": "force",
+                "MONITOR_ASKPASS_SECRET": SSH_PASSWORD_SECRET,
+                "DISPLAY": environment.get("DISPLAY", ":0"),
+            }
+        )
+    else:
+        arguments.extend(["-o", "BatchMode=yes"])
+
+    user = str(settings.get("remote_user", "")).strip()
+    if user:
+        if user.startswith("-") or any(char.isspace() for char in user):
+            raise ValueError("SSH 用户名无效")
+        arguments.extend(["-l", user])
+    port = int(settings.get("remote_port", 0) or 0)
+    if port:
+        arguments.extend(["-p", str(port)])
+    identity_file = str(settings.get("remote_identity_file", "")).strip()
+    if identity_file:
+        arguments.extend(["-i", str(Path(identity_file).expanduser())])
+    arguments.extend([host, remote_command])
+    return arguments, environment
+
+
+def run_remote_command(
+    settings: dict[str, Any], remote_command: str, timeout: float = 7
+) -> subprocess.CompletedProcess[str]:
+    arguments, environment = build_ssh_invocation(settings, remote_command)
+    return subprocess.run(
+        arguments,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=environment,
+        start_new_session=True,
+    )
+
+
+def remote_error_message(stderr: str) -> tuple[str, str]:
+    lowered = stderr.lower()
+    if "permission denied" in lowered or "authentication" in lowered:
+        return "auth_error", "认证失败，请检查 SSH 账号、密码或私钥"
+    if "host key verification failed" in lowered:
+        return "auth_error", "主机密钥校验失败"
+    if any(
+        marker in lowered
+        for marker in (
+            "connection refused",
+            "connection timed out",
+            "no route to host",
+            "could not resolve hostname",
+            "connection closed",
+        )
+    ):
+        return "offline", "已关机或网络不可达"
+    return "error", "SSH 状态读取失败"
+
+
+class RemoteMachineMonitor:
+    def __init__(self) -> None:
+        self._previous_cpu_usage: float | None = None
+        self._previous_time: float | None = None
+        self._previous_target = ""
+
+    def sample(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        current_settings = settings or load_settings()
+        if not current_settings.get("remote_enabled", True):
+            return {"state": "disabled", "message": "远程监控已关闭"}
+
+        target = "|".join(
+            str(current_settings.get(key, ""))
+            for key in ("remote_host", "remote_user", "remote_port")
+        )
+        if target != self._previous_target:
+            self._previous_cpu_usage = None
+            self._previous_time = None
+            self._previous_target = target
+
+        command = (
+            "monitor_python=$(command -v python3 || command -v python || "
+            "printf /root/miniconda3/bin/python); "
+            f"exec \"$monitor_python\" -c {shlex.quote(REMOTE_METRICS_SCRIPT)}"
+        )
+        try:
+            result = run_remote_command(current_settings, command)
+        except ValueError as exc:
+            return {"state": "error", "message": str(exc)}
+        except subprocess.TimeoutExpired:
+            return {"state": "offline", "message": "连接超时，已关机或网络不可达"}
+        except (FileNotFoundError, OSError):
+            return {"state": "error", "message": "本机 SSH 客户端不可用"}
+
+        if result.returncode != 0:
+            state, message = remote_error_message(result.stderr)
+            self._previous_cpu_usage = None
+            self._previous_time = None
+            return {"state": state, "message": message}
+        try:
+            payload = json.loads(result.stdout.strip().splitlines()[-1])
+            if not isinstance(payload, dict):
+                raise ValueError
+        except (IndexError, TypeError, ValueError, json.JSONDecodeError):
+            return {"state": "error", "message": "开发机返回了无法识别的数据"}
+
+        now = time.monotonic()
+        cpu_usage = None
+        raw_usage = payload.get("cpu_usage_usec")
+        quota = payload.get("cpu_quota")
+        if (
+            self._previous_cpu_usage is not None
+            and self._previous_time is not None
+            and isinstance(raw_usage, (int, float))
+            and isinstance(quota, (int, float))
+            and quota > 0
+        ):
+            elapsed = max(0.1, now - self._previous_time)
+            cpu_usage = min(
+                100.0,
+                max(
+                    0.0,
+                    (raw_usage - self._previous_cpu_usage)
+                    / 1_000_000
+                    / elapsed
+                    / quota
+                    * 100.0,
+                ),
+            )
+        self._previous_cpu_usage = (
+            float(raw_usage) if isinstance(raw_usage, (int, float)) else None
+        )
+        self._previous_time = now
+        payload.update({"state": "online", "message": "在线", "cpu_usage": cpu_usage})
+        return payload
+
+
+def shutdown_remote_machine(settings: dict[str, Any]) -> tuple[bool, str]:
+    try:
+        result = run_remote_command(settings, "/usr/bin/shutdown", timeout=10)
+    except ValueError as exc:
+        return False, str(exc)
+    except subprocess.TimeoutExpired:
+        return False, "关机命令响应超时，请稍后检查实例状态"
+    except (FileNotFoundError, OSError):
+        return False, "无法启动本机 SSH 客户端"
+    if result.returncode == 0:
+        return True, "关机命令已发送，正在等待实例停止"
+    if result.returncode == 255 and any(
+        marker in result.stderr.lower()
+        for marker in ("closed by remote host", "connection to ")
+    ):
+        return True, "关机命令已发送，SSH 连接已由开发机关闭"
+    _state, message = remote_error_message(result.stderr)
+    return False, message
+
+
+def power_on_autodl_instance(settings: dict[str, Any]) -> tuple[bool, str]:
+    instance_uuid = str(settings.get("remote_instance_uuid", "")).strip()
+    token = load_secret(AUTODL_TOKEN_SECRET)
+    if not instance_uuid:
+        return False, "请先在设置中填写 AutoDL 实例 UUID"
+    if not token:
+        return False, "请先在设置中保存 AutoDL Authorization Token"
+
+    api_type = str(settings.get("remote_api_type", "auto"))
+    if api_type == "auto":
+        api_type = "pro" if instance_uuid.startswith("pro-") else "standard"
+    if api_type == "pro":
+        endpoint = "https://api.autodl.com/api/v1/dev/instance/pro/power_on"
+    else:
+        endpoint = "https://www.autodl.com/api/v1/instance/power_on"
+
+    body = json.dumps(
+        {"instance_uuid": instance_uuid, "payload": "gpu"}
+    ).encode("utf-8")
+    request = Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": token,
+            "Content-Type": "application/json;charset=UTF-8",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urlopen(request, timeout=12) as response:
+            response_body = response.read().decode("utf-8", errors="replace")
+        payload = json.loads(response_body)
+    except HTTPError as exc:
+        return False, f"AutoDL API 拒绝请求（HTTP {exc.code}）"
+    except URLError:
+        return False, "无法连接 AutoDL API"
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False, "AutoDL API 返回了无法识别的数据"
+    if not isinstance(payload, dict):
+        return False, "AutoDL API 返回了无法识别的数据"
+    if payload.get("code") == "Success":
+        return True, "开机请求已提交；启动 GPU 通常需要一点时间"
+    message = str(payload.get("msg") or payload.get("code") or "未知错误")
+    return False, f"AutoDL 开机失败：{message}"
+
+
 def temperature_class(value: float | None) -> str:
     if value is None:
         return "muted"
@@ -674,6 +1145,20 @@ def format_network_rate(rx: float, tx: float) -> str:
     return f"↓ {format_speed(rx)}   ↑ {format_speed(tx)}"
 
 
+def format_duration(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "—"
+    total = max(0, int(seconds))
+    days, remainder = divmod(total, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes = remainder // 60
+    if days:
+        return f"{days}天 {hours}小时"
+    if hours:
+        return f"{hours}小时 {minutes}分"
+    return f"{minutes}分钟"
+
+
 def set_label_class(label: Gtk.Label, css_class: str) -> None:
     context = label.get_style_context()
     for class_name in STYLE_CLASSES:
@@ -685,9 +1170,12 @@ class TemperatureWidget(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title="桌面硬件监控")
         self._refreshing = False
+        self._remote_refreshing = False
+        self._remote_state = "unknown"
         self._value_labels: dict[str, Gtk.Label] = {}
         self._network_monitor = NetworkMonitor()
         self._performance_monitor = PerformanceMonitor()
+        self._remote_monitor = RemoteMachineMonitor()
         self._opacity = float(load_settings()["opacity"])
         self._css_provider = Gtk.CssProvider()
 
@@ -713,7 +1201,11 @@ class TemperatureWidget(Gtk.Window):
 
         GLib.idle_add(self._position_window)
         GLib.timeout_add_seconds(REFRESH_SECONDS, self._request_refresh)
+        GLib.timeout_add_seconds(
+            REMOTE_REFRESH_SECONDS, self._request_remote_refresh
+        )
         self._request_refresh()
+        self._request_remote_refresh()
 
     def _install_css(self) -> None:
         css = f"""
@@ -831,6 +1323,8 @@ class TemperatureWidget(Gtk.Window):
         ):
             self._add_hardware_section(content, section_name, rows)
 
+        self._add_remote_section(content)
+
         self._network_hint = Gtk.Label(label="正在识别代理核心")
         self._network_hint.set_xalign(0)
         self._network_hint.set_ellipsize(3)
@@ -861,6 +1355,29 @@ class TemperatureWidget(Gtk.Window):
         content.pack_start(section_title, False, False, 0)
         for key, display_name in rows:
             self._add_value_row(content, key, display_name)
+
+    def _add_remote_section(self, content: Gtk.Box) -> None:
+        self._add_separator(content)
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        self._remote_title = Gtk.Label(label="AutoDL 开发机")
+        self._remote_title.set_xalign(0)
+        self._remote_title.get_style_context().add_class("section-title")
+        header.pack_start(self._remote_title, True, True, 0)
+        content.pack_start(header, False, False, 0)
+
+        for key, display_name in (
+            ("remote_state", "连接状态"),
+            ("remote_gpu", "GPU"),
+            ("remote_compute", "CPU / 内存"),
+            ("remote_storage", "存储"),
+        ):
+            self._add_value_row(content, key, display_name)
+
+        self._remote_hint = Gtk.Label(label="正在连接开发机")
+        self._remote_hint.set_xalign(0)
+        self._remote_hint.set_line_wrap(True)
+        self._remote_hint.get_style_context().add_class("footer")
+        content.pack_start(self._remote_hint, False, False, 0)
 
     def _add_value_row(self, content: Gtk.Box, key: str, display_name: str) -> None:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -905,6 +1422,22 @@ class TemperatureWidget(Gtk.Window):
             snapshot = {"error": str(exc)}
         GLib.idle_add(self._apply_snapshot, snapshot)
 
+    def _request_remote_refresh(self) -> bool:
+        if self._remote_refreshing:
+            return True
+        self._remote_refreshing = True
+        threading.Thread(
+            target=self._read_remote_in_background, daemon=True
+        ).start()
+        return True
+
+    def _read_remote_in_background(self) -> None:
+        try:
+            snapshot = self._remote_monitor.sample()
+        except Exception as exc:  # Keep local monitoring alive on remote failures.
+            snapshot = {"state": "error", "message": str(exc)}
+        GLib.idle_add(self._apply_remote_snapshot, snapshot)
+
     def _set_value(self, key: str, text: str, css_class: str = "muted") -> None:
         label = self._value_labels[key]
         set_label_class(label, css_class)
@@ -916,6 +1449,105 @@ class TemperatureWidget(Gtk.Window):
             return
         self._opacity = opacity
         self._install_css()
+
+    def _apply_remote_snapshot(self, snapshot: dict[str, Any]) -> bool:
+        self._remote_refreshing = False
+        set_label_class(self._remote_hint, "muted")
+        settings = load_settings()
+        name = str(settings.get("remote_name") or "开发机")
+        self._remote_title.set_text(name)
+        state = str(snapshot.get("state", "error"))
+        self._remote_state = state
+
+        if state != "online":
+            state_text = {
+                "disabled": "未启用",
+                "offline": "离线 / 不可达",
+                "auth_error": "SSH 认证失败",
+                "error": "连接异常",
+            }.get(state, "正在连接")
+            state_class = "muted" if state in {"disabled", "offline"} else "temp-hot"
+            self._set_value("remote_state", state_text, state_class)
+            for key in ("remote_gpu", "remote_compute", "remote_storage"):
+                self._set_value(key, "—", "muted")
+            self._remote_hint.set_text(str(snapshot.get("message", "等待重试")))
+            return False
+
+        hostname = str(snapshot.get("hostname") or settings.get("remote_host") or name)
+        uptime = format_duration(snapshot.get("uptime"))
+        self._set_value(
+            "remote_state", f"在线 · {hostname} · {uptime}", "temp-normal"
+        )
+
+        gpu = snapshot.get("gpu")
+        if isinstance(gpu, dict):
+            gpu_usage = gpu.get("utilization")
+            gpu_text = (
+                f"{format_temperature(gpu.get('temperature'))}"
+                f"  ·  {format_percent(gpu_usage)}"
+            )
+            memory_total = gpu.get("memory_total")
+            memory_used = gpu.get("memory_used")
+            if isinstance(memory_total, (int, float)) and isinstance(
+                memory_used, (int, float)
+            ):
+                gpu_text += (
+                    f"  ·  {memory_used / 1024:.1f}/{memory_total / 1024:.1f} GB"
+                )
+            if isinstance(gpu.get("power"), (int, float)):
+                gpu_text += f"  ·  {gpu['power']:.0f} W"
+            self._set_value("remote_gpu", gpu_text, usage_class(gpu_usage))
+        else:
+            self._set_value("remote_gpu", "未检测到 NVIDIA GPU", "muted")
+
+        cpu_usage = snapshot.get("cpu_usage")
+        cpu_quota = snapshot.get("cpu_quota")
+        memory_total = snapshot.get("memory_total")
+        memory_used = snapshot.get("memory_used")
+        memory_percent = (
+            memory_used / memory_total * 100.0
+            if isinstance(memory_used, (int, float))
+            and isinstance(memory_total, (int, float))
+            and memory_total
+            else None
+        )
+        compute_text = f"CPU {format_percent(cpu_usage)}"
+        if isinstance(cpu_quota, (int, float)):
+            compute_text += f" · {cpu_quota:g} 核"
+        if isinstance(memory_used, (int, float)) and isinstance(
+            memory_total, (int, float)
+        ):
+            compute_text += (
+                f" · 内存 {format_capacity(memory_used)}/"
+                f"{format_capacity(memory_total)}"
+            )
+        self._set_value(
+            "remote_compute",
+            compute_text,
+            usage_class(max(value for value in (cpu_usage, memory_percent) if value is not None))
+            if cpu_usage is not None or memory_percent is not None
+            else "muted",
+        )
+
+        disk_parts: list[str] = []
+        for label, key in (("系统", "disk_root"), ("数据", "disk_data")):
+            disk = snapshot.get(key)
+            if not isinstance(disk, dict) or not disk.get("total"):
+                continue
+            percent = disk["used"] / disk["total"] * 100.0
+            disk_parts.append(
+                f"{label} {format_capacity(disk['used'])}/{format_capacity(disk['total'])}"
+                f" ({percent:.0f}%)"
+            )
+        self._set_value(
+            "remote_storage",
+            " · ".join(disk_parts) if disk_parts else "—",
+            "network-direct" if disk_parts else "muted",
+        )
+        self._remote_hint.set_text(
+            "远程数据每 8 秒刷新 · 电源控制位于硬件监控设置"
+        )
+        return False
 
     def _apply_snapshot(self, snapshot: dict[str, Any]) -> bool:
         self._refreshing = False
@@ -1108,7 +1740,13 @@ class TemperatureWidget(Gtk.Window):
             settings_item.connect("activate", lambda *_args: launch_control_panel())
             menu.append(settings_item)
             refresh_item = Gtk.MenuItem(label="立即刷新")
-            refresh_item.connect("activate", lambda *_args: self._request_refresh())
+            refresh_item.connect(
+                "activate",
+                lambda *_args: (
+                    self._request_refresh(),
+                    self._request_remote_refresh(),
+                ),
+            )
             menu.append(refresh_item)
             close_item = Gtk.MenuItem(label="关闭小组件")
             close_item.connect("activate", lambda *_args: Gtk.main_quit())
@@ -1146,17 +1784,21 @@ def service_is_enabled() -> bool:
 class SettingsWindow(Gtk.ApplicationWindow):
     def __init__(self, application: Gtk.Application) -> None:
         super().__init__(application=application, title="硬件监控设置")
-        self.set_default_size(480, 430)
-        self.set_resizable(False)
+        self.set_default_size(600, 690)
+        self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_icon_name(APP_ICON)
-        self._syncing = False
+        self._syncing = True
+        self._settings_remote_refreshing = False
+        self._settings_remote_action_in_progress = False
+        self._settings_remote_state = "unknown"
+        self._settings_remote_monitor = RemoteMachineMonitor()
 
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        outer.set_margin_top(24)
-        outer.set_margin_bottom(22)
-        outer.set_margin_start(26)
-        outer.set_margin_end(26)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        outer.set_margin_top(20)
+        outer.set_margin_bottom(16)
+        outer.set_margin_start(22)
+        outer.set_margin_end(22)
         self.add(outer)
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
@@ -1167,23 +1809,53 @@ class SettingsWindow(Gtk.ApplicationWindow):
         title.set_xalign(0)
         title.set_markup("<span size='x-large' weight='bold'>桌面硬件监控</span>")
         heading.pack_start(title, False, False, 0)
-        description = Gtk.Label(label="温度、负载、内存、存储、风扇与网络状态")
+        description = Gtk.Label(label="本机与远程开发机状态、连接和电源控制")
         description.set_xalign(0)
         heading.pack_start(description, False, False, 0)
         header.pack_start(heading, True, True, 0)
         outer.pack_start(header, False, False, 0)
 
-        separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        outer.pack_start(separator, False, False, 0)
+        notebook = Gtk.Notebook()
+        notebook.set_scrollable(True)
+        notebook.append_page(self._build_local_settings_page(), Gtk.Label(label="本机"))
+        notebook.append_page(
+            self._build_remote_settings_page(), Gtk.Label(label="开发机")
+        )
+        outer.pack_start(notebook, True, True, 0)
 
+        self._status_label = Gtk.Label()
+        self._status_label.set_xalign(0)
+        self._status_label.set_line_wrap(True)
+        self._status_label.get_style_context().add_class("dim-label")
+        outer.pack_end(self._status_label, False, False, 0)
+
+        self._syncing = False
+        self._sync_service_switches()
+        GLib.timeout_add_seconds(2, self._sync_service_switches)
+        GLib.timeout_add_seconds(
+            REMOTE_REFRESH_SECONDS, self._request_settings_remote_refresh
+        )
+        self._request_settings_remote_refresh()
+
+    @staticmethod
+    def _page_box() -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.set_margin_top(20)
+        page.set_margin_bottom(20)
+        page.set_margin_start(16)
+        page.set_margin_end(16)
+        return page
+
+    def _build_local_settings_page(self) -> Gtk.Widget:
+        page = self._page_box()
         self._running_switch = self._add_switch_row(
-            outer,
+            page,
             "显示桌面小组件",
             "立即开启或关闭右上角的监控面板",
             self._on_running_state_set,
         )
         self._autostart_switch = self._add_switch_row(
-            outer,
+            page,
             "登录后自动启动",
             "每次进入桌面时自动显示小组件",
             self._on_autostart_state_set,
@@ -1203,13 +1875,13 @@ class SettingsWindow(Gtk.ApplicationWindow):
         fan_header.pack_end(self._fan_combo, False, False, 0)
         fan_box.pack_start(fan_header, False, False, 0)
         fan_note = Gtk.Label(
-            label="硬件不支持安全的强制停转；自动模式会在低温时自行停转，并保留过热保护。"
+            label="自动模式保留固件温控与过热保护；不提供不安全的强制停转。"
         )
         fan_note.set_xalign(0)
         fan_note.set_line_wrap(True)
         fan_note.get_style_context().add_class("dim-label")
         fan_box.pack_start(fan_note, False, False, 0)
-        outer.pack_start(fan_box, False, False, 0)
+        page.pack_start(fan_box, False, False, 0)
 
         opacity_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         opacity_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1219,7 +1891,6 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._opacity_value = Gtk.Label()
         opacity_header.pack_end(self._opacity_value, False, False, 0)
         opacity_box.pack_start(opacity_header, False, False, 0)
-
         self._opacity_scale = Gtk.Scale.new_with_range(
             Gtk.Orientation.HORIZONTAL, 25, 95, 1
         )
@@ -1227,28 +1898,140 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._opacity_scale.set_value(float(load_settings()["opacity"]) * 100)
         self._opacity_scale.connect("value-changed", self._on_opacity_changed)
         opacity_box.pack_start(self._opacity_scale, False, False, 0)
-        outer.pack_start(opacity_box, False, False, 0)
+        page.pack_start(opacity_box, False, False, 0)
         self._update_opacity_label()
 
         note = Gtk.Label(
             label=(
-                "网速说明：代理速度按本机代理进程的对外连接统计；直连速度为物理网卡总流量减去代理流量。"
-                "代理软件内部规则选择的直连仍会计入“代理网络”。"
+                "网速说明：代理速度按本机代理进程的外连统计；直连速度为物理网卡总流量减去代理流量。"
             )
         )
         note.set_xalign(0)
         note.set_line_wrap(True)
-        note.set_max_width_chars(58)
         note.get_style_context().add_class("dim-label")
-        outer.pack_start(note, False, False, 0)
+        page.pack_start(note, False, False, 0)
+        return page
 
-        self._status_label = Gtk.Label()
-        self._status_label.set_xalign(0)
-        self._status_label.get_style_context().add_class("dim-label")
-        outer.pack_end(self._status_label, False, False, 0)
+    def _build_remote_settings_page(self) -> Gtk.Widget:
+        settings = load_settings()
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        page = self._page_box()
+        scrolled.add(page)
 
-        self._sync_service_switches()
-        GLib.timeout_add_seconds(2, self._sync_service_switches)
+        self._remote_enabled_switch = self._add_switch_row(
+            page,
+            "显示并监控开发机",
+            "通过 SSH 每 8 秒读取一次远程硬件状态",
+            self._on_remote_enabled_state_set,
+        )
+        self._remote_enabled_switch.set_active(
+            bool(settings.get("remote_enabled", True))
+        )
+
+        power_frame = Gtk.Frame(label="开发机电源控制")
+        power_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        power_box.set_margin_top(12)
+        power_box.set_margin_bottom(12)
+        power_box.set_margin_start(14)
+        power_box.set_margin_end(14)
+        power_frame.add(power_box)
+
+        power_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self._settings_remote_state_label = Gtk.Label(label="正在检查 SSH 状态…")
+        self._settings_remote_state_label.set_xalign(0)
+        self._settings_remote_state_label.set_line_wrap(True)
+        power_header.pack_start(
+            self._settings_remote_state_label, True, True, 0
+        )
+        self._settings_power_on = Gtk.Button(label="开机")
+        self._settings_power_on.set_sensitive(False)
+        self._settings_power_on.get_style_context().add_class("suggested-action")
+        self._settings_power_on.connect("clicked", self._on_settings_power_on)
+        power_header.pack_end(self._settings_power_on, False, False, 0)
+        self._settings_power_off = Gtk.Button(label="关机")
+        self._settings_power_off.set_sensitive(False)
+        self._settings_power_off.get_style_context().add_class("destructive-action")
+        self._settings_power_off.connect("clicked", self._on_settings_power_off)
+        power_header.pack_end(self._settings_power_off, False, False, 0)
+        power_box.pack_start(power_header, False, False, 0)
+
+        power_note = Gtk.Label(
+            label="开机会开始计费，关机会终止远程任务；执行前均会再次确认。"
+        )
+        power_note.set_xalign(0)
+        power_note.set_line_wrap(True)
+        power_note.get_style_context().add_class("dim-label")
+        power_box.pack_start(power_note, False, False, 0)
+        page.pack_start(power_frame, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        grid.set_hexpand(True)
+        self._remote_entries: dict[str, Gtk.Entry] = {}
+        fields = (
+            ("remote_name", "显示名称", "例如：AutoDL 开发机", False),
+            ("remote_host", "SSH 主机/别名", "例如：autodl-4090", False),
+            ("remote_user", "SSH 用户名", "留空则使用 ~/.ssh/config", False),
+            ("remote_port", "SSH 端口", "留空则使用 ~/.ssh/config", False),
+            ("remote_identity_file", "私钥路径", "留空则使用 ~/.ssh/config", False),
+            ("ssh_password", "SSH 密码", "留空则保留密钥环中的密码", True),
+            ("remote_instance_uuid", "AutoDL 实例 UUID", "开机 API 所需", False),
+            ("autodl_token", "Authorization Token", "留空则保留密钥环中的 Token", True),
+        )
+        for row, (key, label_text, placeholder, secret) in enumerate(fields):
+            label = Gtk.Label(label=label_text)
+            label.set_xalign(0)
+            grid.attach(label, 0, row, 1, 1)
+            entry = Gtk.Entry()
+            entry.set_hexpand(True)
+            entry.set_placeholder_text(placeholder)
+            entry.set_visibility(not secret)
+            if not secret:
+                value = settings.get(key, "")
+                entry.set_text(str(value or ""))
+            self._remote_entries[key] = entry
+            grid.attach(entry, 1, row, 1, 1)
+        page.pack_start(grid, False, False, 0)
+
+        api_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        api_label = Gtk.Label(label="AutoDL API 类型")
+        api_label.set_xalign(0)
+        api_row.pack_start(api_label, True, True, 0)
+        self._remote_api_combo = Gtk.ComboBoxText()
+        self._remote_api_combo.append("auto", "自动识别")
+        self._remote_api_combo.append("standard", "普通容器实例")
+        self._remote_api_combo.append("pro", "容器实例 Pro")
+        self._remote_api_combo.set_active_id(str(settings.get("remote_api_type", "auto")))
+        api_row.pack_end(self._remote_api_combo, False, False, 0)
+        page.pack_start(api_row, False, False, 0)
+
+        self._credential_state = Gtk.Label()
+        self._credential_state.set_xalign(0)
+        self._credential_state.get_style_context().add_class("dim-label")
+        page.pack_start(self._credential_state, False, False, 0)
+        self._update_credential_state()
+
+        note = Gtk.Label(
+            label=(
+                "用户名、端口和私钥留空时会沿用 ~/.ssh/config。密码和 Token 只保存在 GNOME 系统密钥环。"
+                "关机通过 SSH 执行 /usr/bin/shutdown；开机必须配置实例 UUID 与 AutoDL Token。"
+            )
+        )
+        note.set_xalign(0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("dim-label")
+        page.pack_start(note, False, False, 0)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        clear_button = Gtk.Button(label="清除已存密码与 Token")
+        clear_button.connect("clicked", self._on_clear_remote_credentials)
+        buttons.pack_start(clear_button, False, False, 0)
+        save_button = Gtk.Button(label="保存并测试 SSH")
+        save_button.get_style_context().add_class("suggested-action")
+        save_button.connect("clicked", self._on_save_remote_settings)
+        buttons.pack_end(save_button, False, False, 0)
+        page.pack_start(buttons, False, False, 0)
+        return scrolled
 
     def _add_switch_row(
         self,
@@ -1283,6 +2066,233 @@ class SettingsWindow(Gtk.ApplicationWindow):
         if not self._syncing:
             self._run_service_action("enable" if state else "disable")
         return False
+
+    def _on_remote_enabled_state_set(
+        self, _switch: Gtk.Switch, state: bool
+    ) -> bool:
+        if not self._syncing:
+            save_settings({"remote_enabled": state})
+            self._status_label.set_text("开发机监控设置已更新")
+            self._request_settings_remote_refresh()
+        return False
+
+    def _request_settings_remote_refresh(self) -> bool:
+        if self._settings_remote_refreshing:
+            return True
+        self._settings_remote_refreshing = True
+
+        def worker() -> None:
+            try:
+                snapshot = self._settings_remote_monitor.sample()
+            except Exception as exc:
+                snapshot = {"state": "error", "message": str(exc)}
+            GLib.idle_add(self._apply_settings_remote_snapshot, snapshot)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _apply_settings_remote_snapshot(
+        self, snapshot: dict[str, Any]
+    ) -> bool:
+        self._settings_remote_refreshing = False
+        state = str(snapshot.get("state", "error"))
+        self._settings_remote_state = state
+        settings = load_settings()
+        configured_for_power_on = bool(
+            str(settings.get("remote_instance_uuid", "")).strip()
+            and load_secret(AUTODL_TOKEN_SECRET)
+        )
+
+        if state == "online":
+            hostname = str(
+                snapshot.get("hostname")
+                or settings.get("remote_host")
+                or "开发机"
+            )
+            state_text = f"在线 · {hostname}"
+        else:
+            state_text = {
+                "disabled": "远程监控未启用",
+                "offline": "离线 / 不可达",
+                "auth_error": "SSH 认证失败",
+                "error": "连接异常",
+            }.get(state, "正在检查状态")
+            message = str(snapshot.get("message", ""))
+            if message and message not in state_text:
+                state_text += f" · {message}"
+        self._settings_remote_state_label.set_text(state_text)
+
+        if not self._settings_remote_action_in_progress:
+            self._settings_power_off.set_sensitive(state == "online")
+            self._settings_power_on.set_sensitive(
+                state == "offline" and configured_for_power_on
+            )
+        self._settings_power_on.set_tooltip_text(
+            "通过 AutoDL API 启动 GPU 实例"
+            if configured_for_power_on
+            else "请先保存 AutoDL 实例 UUID 和 Authorization Token"
+        )
+        self._settings_power_off.set_tooltip_text(
+            "通过 SSH 发送 AutoDL 平台关机命令"
+        )
+        return False
+
+    def _confirm_settings_remote_action(self, action: str) -> bool:
+        powering_on = action == "power_on"
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=(
+                Gtk.MessageType.QUESTION
+                if powering_on
+                else Gtk.MessageType.WARNING
+            ),
+            buttons=Gtk.ButtonsType.CANCEL,
+            text="确认启动开发机？" if powering_on else "确认关闭开发机？",
+        )
+        dialog.format_secondary_text(
+            "AutoDL GPU 实例启动后会开始计费。"
+            if powering_on
+            else "关机会终止开发机上的所有运行任务；平台完成关机后，按量 GPU 实例才停止计费。"
+        )
+        dialog.add_button("开机" if powering_on else "关机", Gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        return response == Gtk.ResponseType.OK
+
+    def _on_settings_power_on(self, _button: Gtk.Button) -> None:
+        if self._confirm_settings_remote_action("power_on"):
+            self._start_settings_remote_action("power_on")
+
+    def _on_settings_power_off(self, _button: Gtk.Button) -> None:
+        if self._confirm_settings_remote_action("power_off"):
+            self._start_settings_remote_action("power_off")
+
+    def _start_settings_remote_action(self, action: str) -> None:
+        if self._settings_remote_action_in_progress:
+            return
+        self._settings_remote_action_in_progress = True
+        self._settings_power_on.set_sensitive(False)
+        self._settings_power_off.set_sensitive(False)
+        self._settings_remote_state_label.set_text(
+            "正在提交开机请求…" if action == "power_on" else "正在发送关机命令…"
+        )
+
+        def worker() -> None:
+            settings = load_settings()
+            if action == "power_on":
+                success, message = power_on_autodl_instance(settings)
+            else:
+                success, message = shutdown_remote_machine(settings)
+            GLib.idle_add(
+                self._finish_settings_remote_action, success, message
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_settings_remote_action(
+        self, _success: bool, message: str
+    ) -> bool:
+        self._settings_remote_action_in_progress = False
+        self._settings_remote_state_label.set_text(message)
+        GLib.timeout_add_seconds(
+            3, lambda: (self._request_settings_remote_refresh(), False)[1]
+        )
+        return False
+
+    def _on_save_remote_settings(self, _button: Gtk.Button) -> None:
+        values = {
+            key: entry.get_text().strip()
+            for key, entry in self._remote_entries.items()
+        }
+        host = values["remote_host"]
+        if not host or host.startswith("-") or any(char.isspace() for char in host):
+            self._status_label.set_text("SSH 主机/别名不能为空，且不能包含空格")
+            return
+        port_text = values["remote_port"]
+        try:
+            port = int(port_text) if port_text else 0
+        except ValueError:
+            self._status_label.set_text("SSH 端口必须是数字")
+            return
+        if port and not 1 <= port <= 65535:
+            self._status_label.set_text("SSH 端口必须在 1–65535 之间")
+            return
+
+        save_settings(
+            {
+                "remote_enabled": self._remote_enabled_switch.get_active(),
+                "remote_name": values["remote_name"] or "开发机",
+                "remote_host": host,
+                "remote_user": values["remote_user"],
+                "remote_port": port,
+                "remote_identity_file": values["remote_identity_file"],
+                "remote_instance_uuid": values["remote_instance_uuid"],
+                "remote_api_type": self._remote_api_combo.get_active_id() or "auto",
+            }
+        )
+
+        secret_errors: list[str] = []
+        if values["ssh_password"]:
+            if not store_secret(
+                SSH_PASSWORD_SECRET,
+                values["ssh_password"],
+                "桌面硬件监控：开发机 SSH 密码",
+            ):
+                secret_errors.append("SSH 密码")
+            self._remote_entries["ssh_password"].set_text("")
+        if values["autodl_token"]:
+            if not store_secret(
+                AUTODL_TOKEN_SECRET,
+                values["autodl_token"],
+                "桌面硬件监控：AutoDL Authorization Token",
+            ):
+                secret_errors.append("AutoDL Token")
+            self._remote_entries["autodl_token"].set_text("")
+        self._update_credential_state()
+        if secret_errors:
+            self._status_label.set_text(
+                f"连接设置已保存，但系统密钥环未能保存：{'、'.join(secret_errors)}"
+            )
+            return
+
+        self._status_label.set_text("设置已保存，正在测试 SSH…")
+
+        def worker() -> None:
+            snapshot = RemoteMachineMonitor().sample(load_settings())
+            state = snapshot.get("state")
+            if state == "online":
+                message = f"SSH 连接成功：{snapshot.get('hostname', host)}"
+            else:
+                message = f"SSH 测试失败：{snapshot.get('message', '未知错误')}"
+            GLib.idle_add(
+                self._finish_remote_connection_test, snapshot, message
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_remote_connection_test(
+        self, snapshot: dict[str, Any], message: str
+    ) -> bool:
+        self._apply_settings_remote_snapshot(snapshot)
+        self._status_label.set_text(message)
+        return False
+
+    def _on_clear_remote_credentials(self, _button: Gtk.Button) -> None:
+        clear_secret(SSH_PASSWORD_SECRET)
+        clear_secret(AUTODL_TOKEN_SECRET)
+        self._remote_entries["ssh_password"].set_text("")
+        self._remote_entries["autodl_token"].set_text("")
+        self._update_credential_state()
+        self._status_label.set_text("密钥环中的 SSH 密码和 AutoDL Token 已清除")
+        self._request_settings_remote_refresh()
+
+    def _update_credential_state(self) -> None:
+        password_state = "已保存" if load_secret(SSH_PASSWORD_SECRET) else "未保存"
+        token_state = "已保存" if load_secret(AUTODL_TOKEN_SECRET) else "未保存"
+        self._credential_state.set_text(
+            f"密钥环状态：SSH 密码 {password_state} · AutoDL Token {token_state}"
+        )
 
     def _run_service_action(self, action: str) -> None:
         def worker() -> None:
@@ -1374,13 +2384,27 @@ def run_widget() -> int:
 
 
 def main() -> int:
+    askpass_secret = os.environ.get("MONITOR_ASKPASS_SECRET")
+    if askpass_secret:
+        sys.stdout.write(load_secret(askpass_secret))
+        return 0
+
     parser = argparse.ArgumentParser(description="Desktop hardware monitor")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--widget", action="store_true", help="show desktop widget")
     mode.add_argument("--settings", action="store_true", help="open control panel")
+    mode.add_argument(
+        "--probe-remote",
+        action="store_true",
+        help="read configured remote machine metrics once",
+    )
     arguments = parser.parse_args()
     if arguments.widget:
         return run_widget()
+    if arguments.probe_remote:
+        snapshot = RemoteMachineMonitor().sample()
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        return 0 if snapshot.get("state") == "online" else 1
     application = ControlApplication()
     return application.run([sys.argv[0]])
 
