@@ -1,0 +1,12 @@
+[Unit]
+Description=Desktop Hardware Monitor widget
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/desktop-hardware-monitor/monitor.py --widget
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=桌面硬件监控
+Name[en]=Desktop Hardware Monitor
+Comment=查看温度、负载、内存、存储、风扇与网络状态
+Comment[en]=Monitor temperatures, load, memory, storage, fan and network
+Exec="@APP_DIR@/monitor.py" --settings
+Icon=io.github.AwesomePeiweiPan.Monitor
+Terminal=false
+StartupNotify=true
+Categories=System;Monitor;
+Keywords=hardware;monitor;temperature;network;fan;硬件;温度;网速;风扇;

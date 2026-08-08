@@ -1,0 +1,14 @@
+[Unit]
+Description=Desktop Hardware Monitor HP OMEN fan controller
+After=systemd-modules-load.service
+ConditionPathExistsGlob=/sys/devices/platform/hp-wmi/hwmon/hwmon*/pwm1_enable
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/desktop-hardware-monitor
+ExecStart=/usr/bin/python3 /usr/local/libexec/desktop-hardware-monitor-fan.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
